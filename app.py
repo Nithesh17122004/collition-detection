@@ -1,69 +1,135 @@
-import requests
-import time
 import os
-from flask import Flask, request, jsonify
-from flask_cors import CORS  
+import time
+from pathlib import Path
 
-app = Flask(__name__)
-CORS(app)
+import requests
+from flask import Flask, jsonify, request, send_from_directory
 
-TOKEN = "7595715162:AAEzx3zpJfuhEW5ZdDSGyC8OSxB4v5ScSpo"
-CHAT_ID = "1114449056"
+BASE_DIR = Path(__file__).resolve().parent
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024  # 8 MB upload limit
 
-TELEGRAM_TEXT_URL = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-TELEGRAM_PHOTO_URL = f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
-TELEGRAM_LOCATION_URL = f"https://api.telegram.org/bot{TOKEN}/sendLocation"
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-UPLOAD_FOLDER = "uploads"
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)  
+COOLDOWN_SECONDS = 10
+_last_alert_time = 0.0
 
-# ✅ Cooldown to prevent spam
-last_alert_time = 0  
-COOLDOWN_SECONDS = 10  
 
-def send_telegram_message(message):
-    data = {"chat_id": CHAT_ID, "text": message}
-    return requests.post(TELEGRAM_TEXT_URL, data=data).json()
+@app.get("/")
+def home():
+    return send_from_directory(BASE_DIR, "index.html")
 
-def send_telegram_photo(photo_path):
-    with open(photo_path, "rb") as photo:
-        files = {"photo": photo}
-        data = {"chat_id": CHAT_ID, "caption": "🚨 Object Detected!"}
-        return requests.post(TELEGRAM_PHOTO_URL, data=data, files=files).json()
 
-def send_telegram_location(latitude, longitude):
-    data = {"chat_id": CHAT_ID, "latitude": latitude, "longitude": longitude}
-    return requests.post(TELEGRAM_LOCATION_URL, data=data).json()
+@app.get("/<path:filename>")
+def frontend_files(filename):
+    # Only expose the two frontend assets required by index.html.
+    if filename not in {"script.js", "style.css"}:
+        return jsonify({"error": "Not found"}), 404
+    return send_from_directory(BASE_DIR, filename)
 
-@app.route("/send-alert", methods=["POST"])
+
+@app.get("/health")
+def health():
+    return jsonify({"status": "ok"}), 200
+
+
+def telegram_post(method, *, data, photo=None):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        raise RuntimeError("Telegram credentials are not configured on the server")
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+    files = None
+    if photo is not None:
+        files = {
+            "photo": (
+                photo.filename or "capture.png",
+                photo.stream,
+                photo.mimetype or "image/png",
+            )
+        }
+
+    response = requests.post(url, data=data, files=files, timeout=25)
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError("Telegram rejected the alert request")
+    return result
+
+
+@app.post("/send-alert")
 def send_alert():
-    global last_alert_time
-    current_time = time.time()
-    
-    if current_time - last_alert_time < COOLDOWN_SECONDS:
-        return jsonify({"status": "error", "message": "Alert cooldown active"})
+    global _last_alert_time
 
-    data = request.form
-    message = data.get("message", "🚨 Object detected!")
-    latitude = data.get("latitude")
-    longitude = data.get("longitude")
-    
-    file = request.files.get("photo")
-    photo_path = None
-    if file:
-        photo_path = os.path.join(UPLOAD_FOLDER, file.filename)
-        file.save(photo_path)
-    
-    send_telegram_message(message)
+    now = time.time()
+    if now - _last_alert_time < COOLDOWN_SECONDS:
+        return jsonify({
+            "status": "error",
+            "message": "Alert cooldown active. Please try again shortly."
+        }), 429
 
-    if photo_path:
-        send_telegram_photo(photo_path)
-    
+    message = (request.form.get("message") or "Object detected!").strip()[:800]
+    latitude = request.form.get("latitude")
+    longitude = request.form.get("longitude")
+    photo = request.files.get("photo")
+
+    location_data = None
     if latitude and longitude:
-        send_telegram_location(latitude, longitude)
+        try:
+            lat = float(latitude)
+            lon = float(longitude)
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                location_data = {"latitude": lat, "longitude": lon}
+        except (TypeError, ValueError):
+            location_data = None
 
-    last_alert_time = current_time
-    return jsonify({"status": "success", "message": "Alert sent!"})
+    try:
+        telegram_post(
+            "sendMessage",
+            data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+        )
+
+        if photo and photo.filename:
+            telegram_post(
+                "sendPhoto",
+                data={
+                    "chat_id": TELEGRAM_CHAT_ID,
+                    "caption": "Object detected — captured image",
+                },
+                photo=photo,
+            )
+
+        if location_data:
+            telegram_post(
+                "sendLocation",
+                data={"chat_id": TELEGRAM_CHAT_ID, **location_data},
+            )
+
+        _last_alert_time = now
+        return jsonify({"status": "success", "message": "Alert sent!"}), 200
+
+    except RuntimeError as exc:
+        app.logger.error("Telegram alert configuration error: %s", exc)
+        return jsonify({
+            "status": "error",
+            "message": "Telegram alerts are not configured. Add the required server environment variables."
+        }), 503
+    except requests.RequestException:
+        app.logger.exception("Telegram API request failed")
+        return jsonify({
+            "status": "error",
+            "message": "Telegram could not receive the alert. Please try again later."
+        }), 502
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({"status": "error", "message": "Uploaded image exceeds the 8 MB limit."}), 413
+
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", "10000")),
+        debug=False,
+    )
