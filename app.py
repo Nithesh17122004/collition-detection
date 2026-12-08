@@ -107,6 +107,7 @@ def send_alert():
 
     delivered = 0
     failed = 0
+    failure_reasons = []
 
     # Process recipients independently so one invalid/unreachable chat does
     # not prevent the other recipient from receiving the alert.
@@ -135,9 +136,26 @@ def send_alert():
 
             delivered += 1
 
-        except (RuntimeError, requests.RequestException):
-            # Do not log request exception text: it may contain the bot-token URL.
-            app.logger.warning("Telegram delivery failed for one configured recipient.")
+        except RuntimeError as exc:
+            app.logger.warning("Telegram configuration error: %s", str(exc)[:160])
+            failure_reasons.append(str(exc)[:160])
+            failed += 1
+        except requests.HTTPError as exc:
+            # Log only Telegram's response status/description, never the request URL
+            # because the URL contains the bot token.
+            status_code = exc.response.status_code if exc.response is not None else 0
+            try:
+                description = (exc.response.json().get("description") or "") if exc.response is not None else ""
+            except ValueError:
+                description = ""
+            safe_detail = f"Telegram API HTTP {status_code}: {description or 'request rejected'}"
+            app.logger.warning("%s", safe_detail[:240])
+            failure_reasons.append(safe_detail[:240])
+            failed += 1
+        except requests.RequestException as exc:
+            safe_detail = f"Telegram network error: {type(exc).__name__}"
+            app.logger.warning("%s", safe_detail)
+            failure_reasons.append(safe_detail)
             failed += 1
 
     if delivered:
