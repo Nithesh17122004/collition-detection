@@ -9,8 +9,20 @@ BASE_DIR = Path(__file__).resolve().parent
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024  # 8 MB upload limit
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+
+# Add multiple recipient IDs in Render as a comma-separated value:
+# TELEGRAM_CHAT_IDS=111111111,222222222
+# The singular variable remains supported for backward compatibility.
+_raw_chat_ids = os.environ.get("TELEGRAM_CHAT_IDS", "")
+if not _raw_chat_ids:
+    _raw_chat_ids = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+TELEGRAM_CHAT_IDS = list(dict.fromkeys(
+    chat_id.strip()
+    for chat_id in _raw_chat_ids.split(",")
+    if chat_id.strip()
+))
 
 COOLDOWN_SECONDS = 10
 _last_alert_time = 0.0
@@ -34,13 +46,17 @@ def health():
     return jsonify({"status": "ok"}), 200
 
 
-def telegram_post(method, *, data, photo=None):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        raise RuntimeError("Telegram credentials are not configured on the server")
+def telegram_post(method, *, chat_id, data, photo=None):
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("Telegram bot token is not configured")
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
+    payload = {**data, "chat_id": chat_id}
     files = None
+
     if photo is not None:
+        # The same uploaded image is sent separately to each recipient.
+        photo.stream.seek(0)
         files = {
             "photo": (
                 photo.filename or "capture.png",
@@ -49,7 +65,7 @@ def telegram_post(method, *, data, photo=None):
             )
         }
 
-    response = requests.post(url, data=data, files=files, timeout=25)
+    response = requests.post(url, data=payload, files=files, timeout=25)
     response.raise_for_status()
     result = response.json()
     if not result.get("ok"):
@@ -68,6 +84,12 @@ def send_alert():
             "message": "Alert cooldown active. Please try again shortly."
         }), 429
 
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_IDS:
+        return jsonify({
+            "status": "error",
+            "message": "Telegram alerts are not configured. Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_IDS in Render."
+        }), 503
+
     message = (request.form.get("message") or "Object detected!").strip()[:800]
     latitude = request.form.get("latitude")
     longitude = request.form.get("longitude")
@@ -83,48 +105,71 @@ def send_alert():
         except (TypeError, ValueError):
             location_data = None
 
-    try:
-        telegram_post(
-            "sendMessage",
-            data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
-        )
+    delivered = 0
+    failed = 0
 
-        if photo and photo.filename:
+    # Process recipients independently so one invalid/unreachable chat does
+    # not prevent the other recipient from receiving the alert.
+    for chat_id in TELEGRAM_CHAT_IDS:
+        try:
             telegram_post(
-                "sendPhoto",
-                data={
-                    "chat_id": TELEGRAM_CHAT_ID,
-                    "caption": "Object detected — captured image",
-                },
-                photo=photo,
+                "sendMessage",
+                chat_id=chat_id,
+                data={"text": message},
             )
 
-        if location_data:
-            telegram_post(
-                "sendLocation",
-                data={"chat_id": TELEGRAM_CHAT_ID, **location_data},
-            )
+            if photo and photo.filename:
+                telegram_post(
+                    "sendPhoto",
+                    chat_id=chat_id,
+                    data={"caption": "Object detected — captured image"},
+                    photo=photo,
+                )
 
+            if location_data:
+                telegram_post(
+                    "sendLocation",
+                    chat_id=chat_id,
+                    data=location_data,
+                )
+
+            delivered += 1
+
+        except (RuntimeError, requests.RequestException):
+            # Do not log request exception text: it may contain the bot-token URL.
+            app.logger.warning("Telegram delivery failed for one configured recipient.")
+            failed += 1
+
+    if delivered:
         _last_alert_time = now
-        return jsonify({"status": "success", "message": "Alert sent!"}), 200
 
-    except RuntimeError as exc:
-        app.logger.error("Telegram alert configuration error: %s", exc)
+    if failed and delivered:
+        return jsonify({
+            "status": "partial",
+            "message": "Alert delivered to some recipients; check Telegram chat permissions and IDs.",
+            "delivered": delivered,
+            "failed": failed,
+        }), 207
+
+    if failed:
         return jsonify({
             "status": "error",
-            "message": "Telegram alerts are not configured. Add the required server environment variables."
-        }), 503
-    except requests.RequestException:
-        app.logger.exception("Telegram API request failed")
-        return jsonify({
-            "status": "error",
-            "message": "Telegram could not receive the alert. Please try again later."
+            "message": "Telegram could not deliver the alert. Check the bot token and chat IDs."
         }), 502
+
+    return jsonify({
+        "status": "success",
+        "message": "Alert sent to all configured recipients!",
+        "delivered": delivered,
+    }), 200
 
 
 @app.errorhandler(413)
 def request_too_large(_error):
-    return jsonify({"status": "error", "message": "Uploaded image exceeds the 8 MB limit."}), 413
+    return jsonify({
+        "status": "error",
+        "message": "Uploaded image exceeds the 8 MB limit."
+    }), 413
 
 
 if __name__ == "__main__":
