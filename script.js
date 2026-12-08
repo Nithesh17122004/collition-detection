@@ -137,7 +137,8 @@ async function capturePhotoAndSendAlert(objectType, widthRatio) {
 
         if (!response.ok) {
             const reason = result.message || `Server returned HTTP ${response.status}`;
-            setStatus(`Telegram alert failed: ${reason}`, "error");
+            const details = Array.isArray(result.details) ? result.details.join(" | ") : "";
+            setStatus(`Telegram alert failed: ${reason} ${details}`, "error");
             console.error("Alert request failed:", reason);
             return;
         }
